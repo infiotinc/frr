@@ -71,6 +71,9 @@ extern struct zebra_privs_t zserv_privs;
 /* The listener socket for clients connecting to us */
 static int zsock;
 
+/* The accept thread. Kept so that zserv_close() can cancel it (BWAN-21994). */
+static struct thread *t_zserv_accept;
+
 /* The lock that protects access to zapi client objects */
 static pthread_mutex_t client_mutex;
 
@@ -895,8 +898,18 @@ void zserv_close(void)
 	 * routing table doesn't leave us in a bad
 	 * state where a client tries to reconnect
 	 */
-	close(zsock);
-	zsock = -1;
+	/*
+	 * Cancel the accept thread before its socket goes away. The event loop
+	 * keeps running during the staged shutdown, and a thread that is still
+	 * registered on the closed fd would run again, re-arm itself on fd -1
+	 * and trip the assertion in _thread_add_read_write() (BWAN-21994).
+	 */
+	THREAD_OFF(t_zserv_accept);
+
+	if (zsock >= 0) {
+		close(zsock);
+		zsock = -1;
+	}
 
 	/* Free client list's mutex */
 	pthread_mutex_destroy(&client_mutex);
@@ -966,8 +979,11 @@ void zserv_event(struct zserv *client, enum zserv_event event)
 {
 	switch (event) {
 	case ZSERV_ACCEPT:
+		/* Nothing to accept on: not started yet, or already closed. */
+		if (zsock < 0)
+			break;
 		thread_add_read(zrouter.master, zserv_accept, NULL, zsock,
-				NULL);
+				&t_zserv_accept);
 		break;
 	case ZSERV_PROCESS_MESSAGES:
 		thread_add_event(zrouter.master, zserv_process_messages, client,
